@@ -12,9 +12,20 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERIFY = ROOT / ".claude" / "skills" / "verify" / "scripts" / "verify.py"
+VERIFY_REL = Path(".claude") / "skills" / "verify" / "scripts" / "verify.py"
 # Matches `git commit`, `git -C dir commit`, `git -c k=v commit`; not `git commit-tree`.
 GIT_COMMIT = re.compile(r"\bgit(?:\s+-[cC]\s+\S+)*\s+commit(?![-\w])")
+
+
+def checkout_root(cwd: str) -> Path:
+    """The checkout being committed: the agent's cwd, so a worktree verifies its own code."""
+    if cwd:
+        top = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True
+        )
+        if top.returncode == 0 and (Path(top.stdout.strip()) / VERIFY_REL).exists():
+            return Path(top.stdout.strip())
+    return ROOT
 
 
 def main() -> int:
@@ -26,8 +37,10 @@ def main() -> int:
     if not GIT_COMMIT.search(command):
         return 0
 
+    root = checkout_root(payload.get("cwd") or "")
     proc = subprocess.run(
-        [sys.executable, str(VERIFY)], cwd=ROOT, capture_output=True, text=True, errors="replace"
+        [sys.executable, str(root / VERIFY_REL)],
+        cwd=root, capture_output=True, text=True, errors="replace",
     )
     if proc.returncode == 0:
         return 0

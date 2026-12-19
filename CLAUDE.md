@@ -41,4 +41,5 @@ uses as its pan/tilt plant. README.md is the user-facing doc; this file is opera
 - `scout`: read-only research, returns a cited one-page brief.
 - `critic`: adversarial verifier for physics/math/sensor changes; findings come with failing tests.
 - `builder`: implements one well-specified task in a worktree; needs acceptance criteria.
+- `scribe`: updates README/CLAUDE.md/DECISIONS.md from merged code; runs every command it documents.
 - `/tutor`: learning mode (predict-then-run, explain-back). Only loads when invoked.
