@@ -11,6 +11,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # wheel build never compiles the test executables and never needs them.
 option(TD_BUILD_TESTS  "Build the C++ test executables" ON)
 option(TD_BUILD_PYTHON "Build the pybind11 Python module" OFF)
+option(TD_BUILD_VIZ    "Build the raylib/ImGui visualizer" OFF)
 
 add_library(tinydynamics INTERFACE)
 
@@ -47,4 +48,10 @@ endif()
 
 if(TD_BUILD_PYTHON)
     add_subdirectory(python)
+endif()
+
+# Opt-in: downloads raylib/imgui/implot/rlImGui on first configure, so it is
+# OFF by default and verify / pip install never touch it.
+if(TD_BUILD_VIZ)
+    add_subdirectory(viz)
 endif()
