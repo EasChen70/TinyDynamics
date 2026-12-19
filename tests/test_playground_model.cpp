@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 
 #include "playground/PlaygroundModel.h"
 
@@ -68,14 +69,12 @@ void testGhostEnergyGrows() {
     for (int i = 0; i < 10000; ++i) {
         m.stepOnce();
     }
-    // Either outcome counts as growth: diverging is just growth past the bounds.
-    CHECK(m.ghostDiverged() || m.ghostEnergy() > 2.0f * e0);
-    if (m.ghostDiverged()) {
-        std::cout << "(ghost diverged at t = " << m.ghostDivergedAt() << " s) ";
-    } else {
-        std::cout << "(ghost E: " << e0 << " -> " << m.ghostEnergy() << " J, x"
-                  << m.ghostEnergy() / e0 << ", not diverged) ";
-    }
+    // Strict: at these parameters the ghost must grow *measurably*, not diverge. A broken
+    // ghost formula that produced NaN would diverge and must not pass this test.
+    CHECK(!m.ghostDiverged());
+    CHECK(m.ghostEnergy() > 2.0f * e0);
+    std::cout << "(ghost E: " << e0 << " -> " << m.ghostEnergy() << " J, x" << m.ghostEnergy() / e0
+              << ") ";
 }
 
 // AC4: the accumulator takes whole steps and carries the remainder.
@@ -209,6 +208,133 @@ void testSingleStep() {
     CHECK(m.history().size() == 2);
 }
 
+// ---- Regression tests from the critic review (R1-R5) ----
+
+// R1: projectile params are applied on reset() only; the flight in progress keeps
+// its launch (exact solution, range, and gravity).
+void testProjectileParamsDeferred() {
+    PlaygroundModel m({}, {}, 0.01f);
+    for (int i = 0; i < 50; ++i) {
+        m.stepOnce();
+    }
+    const float errBefore = m.projectileError();
+    const float rangeBefore = m.exactRange();
+    const float vyBefore = m.projectile().velocity.y;
+
+    ProjectileParams changed;
+    changed.speed = 30.0f;
+    changed.gravity = 1.0f;
+    m.setProjectileParams(changed);
+    CHECK(m.projectileError() == errBefore);
+    CHECK(m.exactRange() == rangeBefore);
+    m.stepOnce();
+    const float dvy = m.projectile().velocity.y - vyBefore;
+    CHECK(std::fabs(dvy - (-9.81f * 0.01f)) < 1e-4f); // still the launch gravity
+
+    m.reset(); // now applied
+    CHECK(std::fabs(m.projectile().velocity.length() - 30.0f) < 1e-4f);
+    std::cout << "(err held at " << errBefore << " m, dvy = " << dvy << ") ";
+}
+
+// R2: NaN, zero and negative parameters are sanitized: no assert fires (Debug), and
+// history and derived values stay finite (Release).
+void testParamsSanitized() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    PlaygroundModel m({}, {}, 0.01f);
+
+    SpringParams bad;
+    bad.inertia = 0.0f;  // library asserts on this
+    bad.stiffness = nan; // falls back to previous
+    bad.damping = -0.5f; // would add energy
+    m.setSpringParams(bad);
+    CHECK(m.springParams().inertia >= PlaygroundModel::kMinInertia);
+    CHECK(m.springParams().stiffness == 20.0f);
+    CHECK(m.springParams().damping == 0.0f);
+
+    ProjectileParams badP;
+    badP.mass = 0.0f;
+    badP.speed = nan;
+    m.setProjectileParams(badP);
+    m.reset();
+    CHECK(m.projectileParams().mass >= PlaygroundModel::kMinMass);
+    CHECK(m.projectileParams().speed == 12.0f);
+
+    for (int i = 0; i < 300; ++i) {
+        m.stepOnce();
+    }
+    for (std::size_t i = 0; i < m.history().size(); ++i) {
+        CHECK(sampleFinite(m.history()[i]));
+    }
+    CHECK(std::isfinite(m.energyDrift()) && std::isfinite(m.projectileError()) &&
+          std::isfinite(m.stabilityLimit()));
+    std::cout << "(I clamped to " << m.springParams().inertia << ", all finite) ";
+}
+
+// R3: stabilityLimit() accounts for damping: just below it the spring stays bounded,
+// just above it the spring diverges. Swept over the cases the critic reproduced.
+void testStabilityLimitDamped() {
+    struct Case {
+        float inertia, stiffness, damping;
+    };
+    const Case cases[] = {
+        {0.5f, 20.0f, 0.0f}, {0.5f, 20.0f, 1.0f}, {0.5f, 20.0f, 5.0f}, {0.05f, 0.0f, 5.0f}};
+    for (const Case& c : cases) {
+        SpringParams sp;
+        sp.inertia = c.inertia;
+        sp.stiffness = c.stiffness;
+        sp.damping = c.damping;
+        const float limit = PlaygroundModel(sp).stabilityLimit();
+        CHECK(std::isfinite(limit) && limit > 0.0f);
+
+        // Start from the default spring and take a few steps so the body is moving, then
+        // switch to the case live. With k = 0 and omega = 0 nothing would ever move, so an
+        // unstable mode would never be excited and the "above" check would pass vacuously.
+        PlaygroundModel below({}, {}, 0.97f * limit);
+        PlaygroundModel above({}, {}, 1.03f * limit);
+        for (int i = 0; i < 3; ++i) {
+            below.stepOnce();
+            above.stepOnce();
+        }
+        CHECK(below.spring().angularVelocity != 0.0f);
+        below.setSpringParams(sp);
+        above.setSpringParams(sp);
+        for (int i = 0; i < 3000; ++i) {
+            below.stepOnce();
+            above.stepOnce();
+        }
+        CHECK(!below.springDiverged());
+        CHECK(above.springDiverged());
+        std::cout << "(c=" << c.damping << ": " << limit << " s) ";
+    }
+    // Undamped: reduces to 2/omega_n. No stiffness and no damping: no limit.
+    CHECK(std::fabs(PlaygroundModel().stabilityLimit() - 2.0f / std::sqrt(40.0f)) < 1e-6f);
+    SpringParams free;
+    free.stiffness = 0.0f;
+    CHECK(std::isinf(PlaygroundModel(free).stabilityLimit()));
+}
+
+// R4: a tiny-but-nonzero energy reference can't make energyDrift() infinite.
+void testEnergyDriftTinyReference() {
+    SpringParams sp;
+    sp.initialAngle = 1e-20f; // E_ref ~ 1e-39 J (denormal)
+    PlaygroundModel m(sp, {}, 0.5f);
+    for (int i = 0; i < 20; ++i) {
+        m.stepOnce();
+        CHECK(std::isfinite(m.energyDrift()));
+    }
+}
+
+// R5: non-finite or non-positive frame time is ignored instead of stalling advance().
+void testAdvanceIgnoresBadInput() {
+    PlaygroundModel m({}, {}, 0.01f);
+    CHECK(m.advance(std::numeric_limits<double>::quiet_NaN()).steps == 0);
+    CHECK(m.advance(-5.0).steps == 0);
+    CHECK(m.advance(std::numeric_limits<double>::infinity()).steps == 0);
+    const int steps = m.advance(1.0).steps;
+    CHECK(steps == 100 || steps == 99); // 1.0 / float(0.01) rounds either way
+    std::cout << "(advance(1.0) after bad input took " << steps << " steps) ";
+}
+
 int main() {
     std::cout << "Running PlaygroundModel tests...\n";
 
@@ -246,6 +372,26 @@ int main() {
 
     std::cout << "  AC9 single step... ";
     testSingleStep();
+    std::cout << "PASS\n";
+
+    std::cout << "  R1 projectile params deferred... ";
+    testProjectileParamsDeferred();
+    std::cout << "PASS\n";
+
+    std::cout << "  R2 params sanitized... ";
+    testParamsSanitized();
+    std::cout << "PASS\n";
+
+    std::cout << "  R3 damped stability limit... ";
+    testStabilityLimitDamped();
+    std::cout << "PASS\n";
+
+    std::cout << "  R4 drift with tiny reference... ";
+    testEnergyDriftTinyReference();
+    std::cout << "PASS\n";
+
+    std::cout << "  R5 advance ignores bad input... ";
+    testAdvanceIgnoresBadInput();
     std::cout << "PASS\n";
 
     std::cout << "All PlaygroundModel tests passed.\n";

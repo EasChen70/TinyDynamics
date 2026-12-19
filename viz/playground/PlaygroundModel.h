@@ -102,8 +102,17 @@ class PlaygroundModel {
         bool capped; // true when kMaxStepsPerFrame was hit and leftover time was dropped
     };
 
+    // Parameters are sanitized, never asserted on: the GUI lets users type any value
+    // (Ctrl+click on a slider), and the viz runs Debug, where a library assert would
+    // abort the app. Non-finite fields fall back to the previous (or default) value;
+    // finite out-of-range fields are clamped to the nearest valid value.
+    static constexpr float kMinInertia = 1e-3f; // [kg*m^2]
+    static constexpr float kMinMass = 1e-3f;    // [kg]
+    static constexpr float kMinGravity = 1e-3f; // [m/s^2]
+
     explicit PlaygroundModel(SpringParams sp = {}, ProjectileParams pp = {}, float dt = 0.01f)
-        : springParams_(sp), projectileParams_(pp) {
+        : springParams_(sanitize(sp, SpringParams{})),
+          projectileParams_(sanitize(pp, ProjectileParams{})) {
         setDt(dt);
         reset();
     }
@@ -121,7 +130,8 @@ class PlaygroundModel {
         ghostAngle_ = springParams_.initialAngle;
         ghostVelocity_ = 0.0f;
 
-        const ProjectileParams& pp = projectileParams_;
+        activeProjectile_ = projectileParams_; // the launch this flight is compared against
+        const ProjectileParams& pp = activeProjectile_;
         projectile_ = Particle(
             pp.mass, Vec2(0.0f, 0.0f),
             Vec2(pp.speed * std::cos(pp.launchAngle), pp.speed * std::sin(pp.launchAngle)));
@@ -141,14 +151,17 @@ class PlaygroundModel {
     // Live: inertia, stiffness and damping take effect on the next step; the angle
     // is untouched (initialAngle is used on the next reset()). Resets the energy reference.
     void setSpringParams(const SpringParams& sp) {
-        springParams_ = sp;
+        springParams_ = sanitize(sp, springParams_);
         applySpringCoefficients();
         energyRef_ = springEnergy();
     }
 
-    // Stored only; reset() applies it (a mid-flight change would break the exact-solution
-    // comparison).
-    void setProjectileParams(const ProjectileParams& pp) { projectileParams_ = pp; }
+    // Stored only; reset() applies it. The flight in progress keeps using the launch
+    // parameters it started with (exact solution, range, and gravity alike), so a
+    // mid-flight change can't corrupt the comparison.
+    void setProjectileParams(const ProjectileParams& pp) {
+        projectileParams_ = sanitize(pp, projectileParams_);
+    }
 
     // Live; keeps the accumulator. dt must be > 0 [s]. With asserts off (Release), a
     // non-positive or NaN dt is ignored and the previous dt kept, so advance() can't
@@ -164,7 +177,12 @@ class PlaygroundModel {
     // Adds `seconds` of wall time (already scaled by sim speed) and takes as many
     // whole dt steps as fit, carrying the remainder, up to kMaxStepsPerFrame.
     // Pushes one Sample when at least one step was taken.
+    // Non-finite or non-positive `seconds` is ignored (it would otherwise poison or
+    // indebt the accumulator and stall stepping until reset()).
     AdvanceResult advance(double seconds) {
+        if (!(seconds > 0.0) || !std::isfinite(seconds)) {
+            return {0, false};
+        }
         accumulator_ += seconds;
         const double dt = static_cast<double>(dt_);
         int steps = 0;
@@ -191,6 +209,7 @@ class PlaygroundModel {
     }
 
     const SpringParams& springParams() const { return springParams_; }
+    // The stored (pending) projectile params: what the next reset() will launch.
     const ProjectileParams& projectileParams() const { return projectileParams_; }
 
     // omega_n = sqrt(k/I) [rad/s]
@@ -198,14 +217,22 @@ class PlaygroundModel {
         return std::sqrt(springParams_.stiffness / springParams_.inertia);
     }
 
-    // dt_crit = 2/omega_n [s]: undamped semi-implicit Euler is unstable above it.
-    // +infinity when k == 0 (no oscillation, so no limit).
+    // dt_crit [s]: the library's semi-implicit Euler step is unstable for dt >= dt_crit.
+    // With a = k/I and b = c/I the step matrix has det 1 - b*dt and trace
+    // 2 - b*dt - a*dt^2; the Jury criterion gives stability iff a*dt^2 + 2*b*dt < 4
+    // (which also implies b*dt < 2). Solving for dt:
+    //   dt_crit = 4 / (b + sqrt(b^2 + 4a))
+    // This is 2/omega_n when c = 0, and 2/b when k = 0; +infinity when k = c = 0.
+    // (Written in this rationalized form to avoid cancellation when a is small.)
+    // Damping lowers the limit: at defaults with c = 5, dt_crit is 0.153 s, not 0.316 s.
     float stabilityLimit() const {
-        const float wn = naturalFrequency();
-        if (!(wn > 0.0f)) {
+        const float a = springParams_.stiffness / springParams_.inertia;
+        const float b = springParams_.damping / springParams_.inertia;
+        const float denom = b + std::sqrt(b * b + 4.0f * a);
+        if (!(denom > 0.0f)) {
             return std::numeric_limits<float>::infinity();
         }
-        return 2.0f / wn;
+        return 4.0f / denom;
     }
 
     // E = 0.5*I*omega^2 + 0.5*k*theta^2 [J], library body.
@@ -217,17 +244,20 @@ class PlaygroundModel {
     float ghostEnergy() const { return energyOf(ghostAngle_, ghostVelocity_); }
 
     // (E - E_ref) / E_ref, E_ref = energy at the last reset() or setSpringParams().
-    // 0 when E_ref == 0.
+    // 0 when E_ref is below kMinEnergyRef (a relative drift of ~nothing is meaningless
+    // and would overflow to inf) or when the result is not finite.
     float energyDrift() const {
-        if (energyRef_ == 0.0f) {
+        if (!(energyRef_ > kMinEnergyRef)) {
             return 0.0f;
         }
-        return (springEnergy() - energyRef_) / energyRef_;
+        const float drift = (springEnergy() - energyRef_) / energyRef_;
+        return std::isfinite(drift) ? drift : 0.0f;
     }
 
-    // Exact trajectory [m]: x = v0 cos(a) t, y = v0 sin(a) t - g t^2 / 2.
+    // Exact trajectory [m] of the current flight's launch:
+    // x = v0 cos(a) t, y = v0 sin(a) t - g t^2 / 2.
     Vec2 projectileExact(float t) const {
-        const ProjectileParams& pp = projectileParams_;
+        const ProjectileParams& pp = activeProjectile_;
         return Vec2(pp.speed * std::cos(pp.launchAngle) * t,
                     pp.speed * std::sin(pp.launchAngle) * t - 0.5f * pp.gravity * t * t);
     }
@@ -237,9 +267,9 @@ class PlaygroundModel {
         return (projectile_.position - projectileExact(projectileTime())).length();
     }
 
-    // R = v0^2 sin(2a) / g [m]
+    // R = v0^2 sin(2a) / g [m] of the current flight's launch.
     float exactRange() const {
-        const ProjectileParams& pp = projectileParams_;
+        const ProjectileParams& pp = activeProjectile_;
         return pp.speed * pp.speed * std::sin(2.0f * pp.launchAngle) / pp.gravity;
     }
 
@@ -270,6 +300,31 @@ class PlaygroundModel {
   private:
     static constexpr float kMaxAngle = 1e4f;           // [rad]
     static constexpr float kMaxAngularVelocity = 1e6f; // [rad/s]
+    static constexpr float kMinEnergyRef = 1e-9f;      // [J]
+
+    static float finiteOr(float value, float fallback) {
+        return std::isfinite(value) ? value : fallback;
+    }
+
+    static SpringParams sanitize(const SpringParams& in, const SpringParams& prev) {
+        SpringParams out;
+        out.inertia = std::fmax(finiteOr(in.inertia, prev.inertia), kMinInertia);
+        out.stiffness = std::fmax(finiteOr(in.stiffness, prev.stiffness), 0.0f);
+        out.damping = std::fmax(finiteOr(in.damping, prev.damping), 0.0f);
+        out.initialAngle = finiteOr(in.initialAngle, prev.initialAngle);
+        return out;
+    }
+
+    // With mass > 0 and finite speed/angle/gravity the projectile can't go non-finite in
+    // any flight the UI can produce, so it needs no divergence rollback of its own.
+    static ProjectileParams sanitize(const ProjectileParams& in, const ProjectileParams& prev) {
+        ProjectileParams out;
+        out.mass = std::fmax(finiteOr(in.mass, prev.mass), kMinMass);
+        out.speed = std::fmax(finiteOr(in.speed, prev.speed), 0.0f);
+        out.launchAngle = finiteOr(in.launchAngle, prev.launchAngle);
+        out.gravity = std::fmax(finiteOr(in.gravity, prev.gravity), kMinGravity);
+        return out;
+    }
 
     static bool blownUp(float angle, float angularVelocity) {
         return !std::isfinite(angle) || !std::isfinite(angularVelocity) ||
@@ -282,7 +337,7 @@ class PlaygroundModel {
     }
 
     void applySpringCoefficients() {
-        assert(springParams_.damping >= 0.0f);
+        // springParams_ is sanitized, so these library asserts can't fire.
         spring_.setInertia(springParams_.inertia);
         damping_.coefficient = springParams_.damping;
     }
@@ -338,7 +393,7 @@ class PlaygroundModel {
             return;
         }
         const Vec2 prev = projectile_.position;
-        projectile_.applyForce(Vec2(0.0f, -projectileParams_.gravity) * projectile_.mass);
+        projectile_.applyForce(Vec2(0.0f, -activeProjectile_.gravity) * projectile_.mass);
         projectile_.integrate(dt_);
         projectileTime_ += static_cast<double>(dt_);
 
@@ -358,8 +413,9 @@ class PlaygroundModel {
     }
 
     SpringParams springParams_;
-    ProjectileParams projectileParams_;
-    float dt_ = 0.01f; // [s]
+    ProjectileParams projectileParams_; // pending: applied by the next reset()
+    ProjectileParams activeProjectile_; // the current flight's launch
+    float dt_ = 0.01f;                  // [s]
 
     double time_ = 0.0;        // [s]
     double accumulator_ = 0.0; // [s] wall time not yet stepped
