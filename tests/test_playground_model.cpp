@@ -335,6 +335,43 @@ void testAdvanceIgnoresBadInput() {
     std::cout << "(advance(1.0) after bad input took " << steps << " steps) ";
 }
 
+// R6: setDt sanitizes instead of asserting (a typed "nan" in the dt slider aborted the
+// Debug app): NaN, inf, 0 and negative values are ignored and the previous dt kept.
+void testSetDtSanitized() {
+    PlaygroundModel m({}, {}, 0.01f);
+    m.setDt(std::numeric_limits<float>::quiet_NaN());
+    m.setDt(std::numeric_limits<float>::infinity());
+    m.setDt(0.0f);
+    m.setDt(-1.0f);
+    CHECK(m.dt() == 0.01f);
+    m.setDt(0.02f);
+    CHECK(m.dt() == 0.02f);
+}
+
+// R7: history is sampled by sim time, so the 600 samples cover the plots' 10 s window at
+// any sim speed (sampling per frame covered only ~6 s at 0.1x and ~1 s at dt = 1e-4).
+void testHistoryCoversTenSeconds() {
+    struct Case {
+        float dt;
+        double speed;
+    };
+    const Case cases[] = {{0.01f, 0.1}, {0.01f, 1.0}, {1e-4f, 0.1}, {0.01f, 4.0}};
+    for (const Case& c : cases) {
+        PlaygroundModel m({}, {}, c.dt);
+        const double frame = c.speed / 60.0;
+        // 60 s of sim time: enough to fill the history at every speed (4x: 900 frames).
+        const int frames = static_cast<int>(60.0 / frame);
+        for (int i = 0; i < frames; ++i) {
+            m.advance(frame);
+        }
+        const RingBuffer<PlaygroundModel::kHistory>& h = m.history();
+        const double span = h[h.size() - 1].t - h[0].t;
+        CHECK(h.size() == PlaygroundModel::kHistory);
+        CHECK(span >= 9.9);
+        std::cout << "(" << c.speed << "x dt=" << c.dt << ": " << span << " s) ";
+    }
+}
+
 int main() {
     std::cout << "Running PlaygroundModel tests...\n";
 
@@ -392,6 +429,14 @@ int main() {
 
     std::cout << "  R5 advance ignores bad input... ";
     testAdvanceIgnoresBadInput();
+    std::cout << "PASS\n";
+
+    std::cout << "  R6 setDt sanitized... ";
+    testSetDtSanitized();
+    std::cout << "PASS\n";
+
+    std::cout << "  R7 history covers 10 s... ";
+    testHistoryCoversTenSeconds();
     std::cout << "PASS\n";
 
     std::cout << "All PlaygroundModel tests passed.\n";

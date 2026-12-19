@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
+#include <limits>
 
 #include "imgui.h"
 #include "implot.h"
@@ -97,6 +99,44 @@ void plotSeries(const char* label, const History& h, float Sample::* field, ImVe
 
 ImVec4 toIm(Color c, float alpha = 1.0f) {
     return {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, alpha};
+}
+
+// ImGui::SliderFloat that can't produce NaN. Ctrl+click text entry parses "nan", and
+// ImGuiSliderFlags_AlwaysClamp leaves NaN untouched, so a non-finite result reverts to
+// the value before the edit. (The model sanitizes too; this keeps the scene's copies,
+// and the "pending" markers that compare them, finite.)
+bool checkedSlider(const char* label, float* v, float lo, float hi, const char* fmt,
+                   ImGuiSliderFlags flags) {
+    const float before = *v;
+    const bool changed = ImGui::SliderFloat(label, v, lo, hi, fmt, flags);
+    if (!std::isfinite(*v)) {
+        *v = before;
+        return false;
+    }
+    return changed;
+}
+
+// Y limits from the samples visible in [tMin, newest], computed this frame. ImPlot's
+// AutoFit fits to the previous frame's data, so the newest point could sit outside the
+// frame (visible in screenshots of fast-changing runs).
+void setupYFromData(ImAxis axis, const History& h, std::initializer_list<float Sample::*> fields,
+                    double tMin) {
+    double lo = std::numeric_limits<double>::infinity();
+    double hi = -lo;
+    for (std::size_t i = 0; i < h.size(); ++i) {
+        if (h[i].t < tMin)
+            continue;
+        for (float Sample::* f : fields) {
+            lo = std::min(lo, static_cast<double>(h[i].*f));
+            hi = std::max(hi, static_cast<double>(h[i].*f));
+        }
+    }
+    if (!(lo <= hi)) { // no visible samples yet
+        lo = 0.0;
+        hi = 1.0;
+    }
+    const double pad = std::max((hi - lo) * 0.1, std::max(std::fabs(hi), 1.0) * 1e-3);
+    ImPlot::SetupAxisLimits(axis, lo - pad, hi + pad, ImPlotCond_Always);
 }
 
 } // namespace
@@ -255,7 +295,11 @@ void PlaygroundScene::drawSpring(Rectangle panel) const {
     if (model_.dt() > limit && !model_.springDiverged()) {
         std::snprintf(buf, sizeof buf, "dt = %.4f s > dt_crit = %.4f s: unstable", model_.dt(),
                       limit);
-        DrawText(buf, static_cast<int>(panel.x + 10), static_cast<int>(bannerY + 8), 18, kWarn);
+        // The ghost usually diverges first (for dt just above dt_crit, up to ~13 s before
+        // the library spring), and its banner occupies bannerY, so move the warning above it.
+        const bool ghostBanner = showGhost_ && model_.ghostDiverged();
+        const float warnY = ghostBanner ? bannerY - 24.0f : bannerY + 8.0f;
+        DrawText(buf, static_cast<int>(panel.x + 10), static_cast<int>(warnY), 18, kWarn);
     }
     if (model_.springDiverged()) {
         std::snprintf(buf, sizeof buf, "DIVERGED at t = %.3f s", model_.springDivergedAt());
@@ -415,28 +459,33 @@ void PlaygroundScene::guiControls() {
 
     ImGui::SeparatorText("Spring (live)");
     bool live = false;
-    live |= ImGui::SliderFloat("Inertia I", &spring_.inertia, 0.05f, 5.0f, "%.3f kg m^2", log);
-    live |=
-        ImGui::SliderFloat("Stiffness k", &spring_.stiffness, 0.0f, 100.0f, "%.2f N m/rad", lin);
-    live |= ImGui::SliderFloat("Damping c", &spring_.damping, 0.0f, 5.0f, "%.3f N m s/rad", lin);
-    if (live)
+    live |= checkedSlider("Inertia I", &spring_.inertia, 0.05f, 5.0f, "%.3f kg m^2", log);
+    live |= checkedSlider("Stiffness k", &spring_.stiffness, 0.0f, 100.0f, "%.2f N m/rad", lin);
+    live |= checkedSlider("Damping c", &spring_.damping, 0.0f, 5.0f, "%.3f N m s/rad", lin);
+    if (live) {
         applyLiveSpring();
+        // Show what the model actually applied (it sanitizes), so the copies can't drift.
+        spring_.inertia = model_.springParams().inertia;
+        spring_.stiffness = model_.springParams().stiffness;
+        spring_.damping = model_.springParams().damping;
+    }
 
     std::snprintf(label, sizeof label, "theta0 (%.1f deg)%s###theta0",
                   spring_.initialAngle * kRadToDeg,
                   spring_.initialAngle != appliedInitialAngle_ ? " *" : "");
-    ImGui::SliderFloat(label, &spring_.initialAngle, -PI, PI, "%.3f rad", lin);
+    checkedSlider(label, &spring_.initialAngle, -PI, PI, "%.3f rad", lin);
     ImGui::SetItemTooltip("Initial angle, applied on reset");
 
     ImGui::SeparatorText("Time (live)");
-    if (ImGui::SliderFloat("Time step dt", &dt_, 1e-4f, 0.5f, "%.4f s", log)) {
+    if (checkedSlider("Time step dt", &dt_, 1e-4f, 0.5f, "%.4f s", log)) {
         model_.setDt(dt_);
+        dt_ = model_.dt(); // the model ignores invalid dt; show the dt actually in use
     }
     const float limit = model_.stabilityLimit();
     if (dt_ > limit) {
         ImGui::TextColored(kWarnIm, "dt > dt_crit = %.4f s: spring will diverge", limit);
     }
-    ImGui::SliderFloat("Sim speed", &speed_, 0.1f, 4.0f, "%.2f x", log);
+    checkedSlider("Sim speed", &speed_, 0.1f, 4.0f, "%.2f x", log);
 
     const ProjectileParams& applied = model_.projectileParams();
     const bool pending = projectile_.mass != applied.mass || projectile_.speed != applied.speed ||
@@ -447,14 +496,14 @@ void PlaygroundScene::guiControls() {
     ImGui::SeparatorText(label);
     std::snprintf(label, sizeof label, "Mass m%s###mass",
                   projectile_.mass != applied.mass ? " *" : "");
-    ImGui::SliderFloat(label, &projectile_.mass, 0.1f, 10.0f, "%.2f kg", log);
+    checkedSlider(label, &projectile_.mass, 0.1f, 10.0f, "%.2f kg", log);
     std::snprintf(label, sizeof label, "Speed v0%s###v0",
                   projectile_.speed != applied.speed ? " *" : "");
-    ImGui::SliderFloat(label, &projectile_.speed, 1.0f, 30.0f, "%.2f m/s", lin);
+    checkedSlider(label, &projectile_.speed, 1.0f, 30.0f, "%.2f m/s", lin);
     std::snprintf(label, sizeof label, "alpha (%.1f deg)%s###alpha",
                   projectile_.launchAngle * kRadToDeg,
                   projectile_.launchAngle != applied.launchAngle ? " *" : "");
-    ImGui::SliderFloat(label, &projectile_.launchAngle, 0.05f, 1.52f, "%.3f rad", lin);
+    checkedSlider(label, &projectile_.launchAngle, 0.05f, 1.52f, "%.3f rad", lin);
     ImGui::SetItemTooltip("Launch angle above horizontal, applied on reset");
     if (pending)
         ImGui::TextColored(toIm(kBadge), "* pending: press R to apply");
@@ -518,7 +567,7 @@ void PlaygroundScene::guiPlots() {
     const float plotH =
         std::max(kMinPlotHeight, (ImGui::GetContentRegionAvail().y - 2.0f * spacing) / 3.0f);
     const ImPlotFlags flags = ImPlotFlags_NoMouseText | ImPlotFlags_NoTitle;
-    const ImPlotAxisFlags yFlags = ImPlotAxisFlags_AutoFit;
+    const ImPlotAxisFlags yFlags = 0; // limits set from this frame's data (setupYFromData)
     const ImPlotAxisFlags xInner = ImPlotAxisFlags_NoLabel; // only the bottom plot labels t
     const ImPlotLegendFlags legend = ImPlotLegendFlags_Horizontal;
 
@@ -531,6 +580,8 @@ void PlaygroundScene::guiPlots() {
         ImPlot::SetupAxes("t [s]", "theta [rad]", xInner, yFlags);
         ImPlot::SetupAxis(ImAxis_Y2, "omega [rad/s]", ImPlotAxisFlags_AuxDefault | yFlags);
         ImPlot::SetupAxisLimits(ImAxis_X1, tMin, tMax, ImPlotCond_Always);
+        setupYFromData(ImAxis_Y1, h, {&Sample::angle}, tMin);
+        setupYFromData(ImAxis_Y2, h, {&Sample::angularVelocity}, tMin);
         ImPlot::SetupLegend(ImPlotLocation_NorthWest, legend);
         plotSeries("theta", h, &Sample::angle, toIm(kLibrary));
         ImPlot::SetAxes(ImAxis_X1, ImAxis_Y2);
@@ -541,6 +592,10 @@ void PlaygroundScene::guiPlots() {
     if (ImPlot::BeginPlot("##energy", ImVec2(-1, plotH), flags)) {
         ImPlot::SetupAxes("t [s]", "E [J]", xInner, yFlags);
         ImPlot::SetupAxisLimits(ImAxis_X1, tMin, tMax, ImPlotCond_Always);
+        if (showGhost_)
+            setupYFromData(ImAxis_Y1, h, {&Sample::energy, &Sample::ghostEnergy}, tMin);
+        else
+            setupYFromData(ImAxis_Y1, h, {&Sample::energy}, tMin);
         ImPlot::SetupLegend(ImPlotLocation_NorthWest, legend);
         plotSeries("E library", h, &Sample::energy, toIm(kLibrary));
         if (showGhost_)
@@ -550,6 +605,7 @@ void PlaygroundScene::guiPlots() {
     if (ImPlot::BeginPlot("##error", ImVec2(-1, plotH), flags)) {
         ImPlot::SetupAxes("t [s]", "error [m]", 0, yFlags);
         ImPlot::SetupAxisLimits(ImAxis_X1, tMin, tMax, ImPlotCond_Always);
+        setupYFromData(ImAxis_Y1, h, {&Sample::projectileError}, tMin);
         ImPlot::SetupLegend(ImPlotLocation_NorthWest, legend);
         plotSeries("projectile |p - p_exact|", h, &Sample::projectileError, toIm(kExact));
         ImPlot::EndPlot();

@@ -96,7 +96,9 @@ template <std::size_t N> class RingBuffer {
 class PlaygroundModel {
   public:
     static constexpr int kMaxStepsPerFrame = 5000;
-    static constexpr std::size_t kHistory = 600; // one sample per frame: 10 s at 60 fps
+    static constexpr std::size_t kHistory = 600;          // samples kept for the plots
+    static constexpr double kSampleInterval = 1.0 / 60.0; // [s] sim time between samples
+                                                          // 600 * 1/60 s = 10 s of history
     struct AdvanceResult {
         int steps;   // steps taken by this call
         bool capped; // true when kMaxStepsPerFrame was hit and leftover time was dropped
@@ -163,12 +165,11 @@ class PlaygroundModel {
         projectileParams_ = sanitize(pp, projectileParams_);
     }
 
-    // Live; keeps the accumulator. dt must be > 0 [s]. With asserts off (Release), a
-    // non-positive or NaN dt is ignored and the previous dt kept, so advance() can't
-    // run backwards or spin on dt = 0.
+    // Live; keeps the accumulator. dt must be finite and > 0 [s]; anything else is
+    // ignored and the previous dt kept (sanitized like the other params, never asserted:
+    // a typed "nan" in the dt slider used to abort the Debug app).
     void setDt(float dt) {
-        assert(dt > 0.0f);
-        if (!(dt > 0.0f)) {
+        if (!(dt > 0.0f) || !std::isfinite(dt)) {
             return;
         }
         dt_ = dt;
@@ -176,7 +177,10 @@ class PlaygroundModel {
 
     // Adds `seconds` of wall time (already scaled by sim speed) and takes as many
     // whole dt steps as fit, carrying the remainder, up to kMaxStepsPerFrame.
-    // Pushes one Sample when at least one step was taken.
+    // Pushes a Sample when at least one step was taken and at least kSampleInterval of
+    // sim time has passed since the last one. Sampling by sim time (not per frame) means
+    // the kHistory samples always cover kHistory * kSampleInterval = 10 s of sim time,
+    // even at 0.1x speed.
     // Non-finite or non-positive `seconds` is ignored (it would otherwise poison or
     // indebt the accumulator and stall stepping until reset()).
     AdvanceResult advance(double seconds) {
@@ -196,7 +200,9 @@ class PlaygroundModel {
             accumulator_ = 0.0; // drop the backlog instead of freezing the frame
             capped = true;
         }
-        if (steps > 0) {
+        // The 1e-9 s slack keeps float-dt rounding from skipping a sample that is due.
+        if (steps > 0 &&
+            (history_.size() == 0 || time_ - lastSampleTime_ >= kSampleInterval - 1e-9)) {
             pushSample();
         }
         return {steps, capped};
@@ -410,6 +416,7 @@ class PlaygroundModel {
         history_.push(Sample{static_cast<float>(time_), spring_.angularPosition,
                              spring_.angularVelocity, springEnergy(), ghostEnergy(),
                              projectileError()});
+        lastSampleTime_ = time_;
     }
 
     SpringParams springParams_;
@@ -438,4 +445,5 @@ class PlaygroundModel {
     double ghostDivergedAt_ = std::numeric_limits<double>::quiet_NaN();
 
     RingBuffer<kHistory> history_;
+    double lastSampleTime_ = 0.0; // [s] sim time of the newest sample (unused while empty)
 };

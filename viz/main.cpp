@@ -60,6 +60,11 @@ int parseArgs(int argc, char** argv, Options& opt) {
             }
         } else if (std::strcmp(a, "--screenshot") == 0 && hasValue) {
             opt.screenshot = argv[++i];
+            if (opt.screenshot.empty()) {
+                std::fprintf(stderr, "td_viz: --screenshot needs a non-empty path\n");
+                printUsage();
+                return 2;
+            }
         } else if (std::strcmp(a, "--preset") == 0 && hasValue) {
             opt.preset = argv[++i];
             if (opt.preset != "default" && opt.preset != "unstable" && opt.preset != "damped") {
@@ -102,7 +107,8 @@ std::unique_ptr<Scene> makePlayground(const std::string& preset) {
     float dt = 0.01f;
     float speed = 1.0f;
     if (preset == "unstable") {
-        // dt > dt_crit = 2/sqrt(k/I) ~ 0.316 s. |theta| grows ~2.5x per step, so
+        // dt > dt_crit (= 2/omega_n ~ 0.316 s here, since c = 0; see
+        // PlaygroundModel::stabilityLimit for the damped formula). |theta| grows ~2.5x per step, so
         // the 1e4 rad threshold trips after ~10 steps (~3.5 s of sim). At 4x the
         // 120-frame smoke run covers 8 s, enough to show the DIVERGED banner.
         dt = 0.35f;
@@ -123,6 +129,17 @@ int main(int argc, char** argv) {
     SetTraceLogLevel(LOG_WARNING); // keep raylib's INFO chatter out of smoke-run output
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
     InitWindow(opt.width, opt.height, "TinyDynamics Visualizer");
+    if (!IsWindowReady()) {
+        // e.g. no OpenGL 3.3 (Remote Desktop). Without this check WindowShouldClose() is
+        // true immediately and a smoke run would "pass" with exit 0 and no screenshot.
+        std::fprintf(stderr, "td_viz: could not open a window (needs OpenGL 3.3)\n");
+        return 1;
+    }
+    if (GetScreenWidth() != opt.width || GetScreenHeight() != opt.height) {
+        std::fprintf(stderr,
+                     "td_viz: note: window is %dx%d, not the requested %dx%d (screen limit)\n",
+                     GetScreenWidth(), GetScreenHeight(), opt.width, opt.height);
+    }
     SetWindowMinSize(kMinWidth, kMinHeight);
     SetTargetFPS(60);
     SetExitKey(KEY_NULL); // Esc is handled below so ImGui text fields can use it
@@ -137,6 +154,7 @@ int main(int argc, char** argv) {
 
     const bool fixedStep = opt.frames > 0;
     bool quit = false;
+    bool screenshotWritten = false;
     int exitCode = 0;
     for (long frame = 1; !quit && !WindowShouldClose(); ++frame) {
         const bool lastFrame = fixedStep && frame >= opt.frames;
@@ -192,10 +210,19 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "td_viz: failed to write %s\n", opt.screenshot.c_str());
                     exitCode = 1;
                 }
+                screenshotWritten = ok;
             }
             quit = true;
         }
         EndDrawing();
+    }
+
+    // A smoke run closed early (window closed, Esc) never reached its last frame: fail it,
+    // so an agent can't read a stale PNG from an earlier run and believe it.
+    if (!opt.screenshot.empty() && !screenshotWritten && exitCode == 0) {
+        std::fprintf(stderr, "td_viz: closed before frame %ld; %s was not written\n", opt.frames,
+                     opt.screenshot.c_str());
+        exitCode = 1;
     }
 
     scenes.clear();
