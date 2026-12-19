@@ -33,9 +33,27 @@ uses as its pan/tilt plant. README.md is the user-facing doc; this file is opera
 - Read `DECISIONS.md` before changing `sensors/` (e.g. `Ray` direction is always unit length, so `t` is meters).
 - Record new invariants with the `decision-record` Skill.
 
+## Visualizer
+- Opt-in (`TD_BUILD_VIZ`, default OFF), own dir, never needed for `verify`:
+  `cmake -S . -B build-viz -DTD_BUILD_VIZ=ON -DTD_BUILD_TESTS=OFF` →
+  `cmake --build build-viz --config Debug --target td_viz` → `build-viz/viz/Debug/td_viz.exe`.
+  Debug on purpose (library asserts stay on). First configure downloads raylib/imgui/implot/rlImGui.
+- No physics in `viz/`: scenes only call the library. The explicit-Euler ghost in
+  `viz/playground/PlaygroundModel.h` is the one labeled exception.
+- `PlaygroundModel` is pure C++ (no raylib/imgui), tested by `tests/test_playground_model.cpp`
+  (AC1-AC9, R1-R7; part of `verify`). It sanitizes params and dt instead of asserting (a typed
+  "nan" in a slider aborted the Debug app): NaN keeps the previous value, out-of-range is clamped.
+  History is sampled by sim time (1/60 s), so 600 samples always cover the plots' 10 s.
+- Checking the GUI without a human: `td_viz --preset default|unstable|damped --frames N
+  --screenshot out.png [--size WxH]`, then Read the PNG. Write PNGs outside the repo. Exits 0
+  only if the PNG was written (1 if not: no window, closed early, unwritable); bad flags exit 2.
+- Add a scene: subclass `viz/Scene.h`, push it in `viz/main.cpp`, keep its state in a window-free model.
+- See DECISIONS.md ("visualizer is opt-in", "parameters are sanitized").
+
 ## Current state
 - `sensors/Lidar.h`, `sensors/Raycast.h`, `src/sensors/*.cpp`, `viz/lidar_sandbox.cpp` are empty
   stubs on purpose (lidar sandbox in progress). Only `Ray` and `Segment` are implemented.
+- The physics playground scene is the only visualizer scene so far (9 tests in `verify`).
 
 ## Agents
 - `scout`: read-only research, returns a cited one-page brief.

@@ -25,3 +25,6 @@ dist/
 .pytest_cache/
 # Local virtualenv (never commit)
 .venv/
+
+# Agent worktrees (Claude Code)
+.claude/worktrees/
