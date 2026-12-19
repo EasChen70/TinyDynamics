@@ -22,3 +22,5 @@ __pycache__/
 _skbuild/
 dist/
 .pytest_cache/
+# Local virtualenv (never commit)
+.venv/
