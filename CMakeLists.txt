@@ -33,6 +33,7 @@ if(TD_BUILD_TESTS)
         actuator
         pan_tilt_sim
         raycast
+        playground_model
     )
 
     foreach(name IN LISTS TD_TESTS)
@@ -40,6 +41,8 @@ if(TD_BUILD_TESTS)
         target_link_libraries(test_${name} PRIVATE tinydynamics)
         add_test(NAME ${name} COMMAND test_${name})
     endforeach()
+
+    target_include_directories(test_playground_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/viz)
 endif()
 
 if(TD_BUILD_PYTHON)
